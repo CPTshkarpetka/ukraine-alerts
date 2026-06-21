@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { overflow: hidden; background: transparent; user-select: none; }
+  svg { display: block; }
+  #sun-handle { cursor: grab; }
+  #sun-handle.dragging { cursor: grabbing; }
+</style>
+</head>
+<body>
+<svg id="arc-svg" xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 1000 240" width="100%" height="240">
+  <defs>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="7" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <linearGradient id="arcGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%"   stop-color="#1a1a4e"/>
+      <stop offset="25%"  stop-color="#ff8c42"/>
+      <stop offset="50%"  stop-color="#FFD700"/>
+      <stop offset="75%"  stop-color="#ff8c42"/>
+      <stop offset="100%" stop-color="#1a1a4e"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Horizon dashed line -->
+  <line id="horizon" x1="60" y1="220" x2="940" y2="220"
+        stroke="rgba(100,100,120,0.3)" stroke-width="1.5" stroke-dasharray="6,5"/>
+
+  <!-- Full background arc -->
+  <path id="arc-bg"
+        d="M 60,220 A 440,175 0 0,1 940,220"
+        fill="none" stroke="rgba(120,120,140,0.15)"
+        stroke-width="6" stroke-linecap="round"/>
+
+  <!-- Filled progress arc -->
+  <path id="arc-progress" fill="none"
+        stroke="url(#arcGrad)" stroke-width="6"
+        stroke-linecap="round" d=""/>
+
+  <!-- Marker dots + labels (built by JS) -->
+  <g id="markers"></g>
+
+  <!-- Draggable sun/moon -->
+  <g id="sun-handle">
+    <circle id="glow-ring" r="22" opacity="0.2" filter="url(#glow)" fill="#FFD700"/>
+    <circle id="sun-core"  r="13" fill="#FFD700"/>
+    <text   id="sun-icon"  text-anchor="middle" dominant-baseline="middle"
+            font-size="15" pointer-events="none">☀️</text>
+    <text   id="time-lbl"  text-anchor="middle" font-size="13"
+            font-weight="bold" font-family="monospace"
+            fill="#FFD700" pointer-events="none"/>
+  </g>
+</svg>
+
+<script src="https://unpkg.com/streamlit-component-lib@2.0.0/dist/streamlit-component-lib.js"></script>
+<script>
+/* ── Constants ─────────────────────────────────────────────────────────── */
+const CX = 500, CY = 220, RX = 440, RY = 175;
+
+const MARKERS = [
+  {h:0,  icon:'🌙', lbl:'00'},
+  {h:3,  icon:'🌙', lbl:'03'},
+  {h:6,  icon:'🌅', lbl:'06'},
+  {h:9,  icon:'🌤', lbl:'09'},
+  {h:12, icon:'☀️',  lbl:'12'},
+  {h:15, icon:'☀️',  lbl:'15'},
+  {h:18, icon:'🌇', lbl:'18'},
+  {h:21, icon:'🌃', lbl:'21'},
+];
+
+let currentHour = 12;
+let isDragging  = false;
+let themeAccent = '#FFD700';
+let themeTxt    = '#333333';
+
+/* ── Math helpers ──────────────────────────────────────────────────────── */
+function hToAngle(h) { return Math.PI * (1 - h / 24); }
+
+function hToXY(h, drx=0, dry=0) {
+  const a = hToAngle(h);
+  return [CX + (RX+drx)*Math.cos(a),
+          CY - (RY+dry)*Math.sin(a)];
+}
+
+function iconFor(h) {
+  if (h < 6 || h >= 21) return ['🌙', '#7788ff'];
+  if (h < 8 || h >= 18) return [h < 12 ? '🌅' : '🌇', '#ff8c42'];
+  return ['☀️', '#FFD700'];
+}
+
+/* ── Build static markers ──────────────────────────────────────────────── */
+function buildMarkers() {
+  const g = document.getElementById('markers');
+  g.innerHTML = '';
+  const ns = 'http://www.w3.org/2000/svg';
+
+  MARKERS.forEach(({h, icon, lbl}) => {
+    const [mx, my] = hToXY(h);
+    const [ox, oy] = hToXY(h, 30, 26);
+    const [ix, iy] = hToXY(h, -26, -22);
+
+    // Tick dot on arc
+    const dot = document.createElementNS(ns, 'circle');
+    dot.setAttribute('cx', mx.toFixed(1));
+    dot.setAttribute('cy', my.toFixed(1));
+    dot.setAttribute('r',  '3.5');
+    dot.setAttribute('fill', themeTxt + '55');
+    g.appendChild(dot);
+
+    // Emoji outside arc
+    const eEl = document.createElementNS(ns, 'text');
+    eEl.setAttribute('x', ox.toFixed(1));
+    eEl.setAttribute('y', oy.toFixed(1));
+    eEl.setAttribute('text-anchor', 'middle');
+    eEl.setAttribute('dominant-baseline', 'middle');
+    eEl.setAttribute('font-size', '15');
+    eEl.textContent = icon;
+    g.appendChild(eEl);
+
+    // Hour label inside arc
+    const tEl = document.createElementNS(ns, 'text');
+    tEl.setAttribute('x', ix.toFixed(1));
+    tEl.setAttribute('y', iy.toFixed(1));
+    tEl.setAttribute('text-anchor', 'middle');
+    tEl.setAttribute('dominant-baseline', 'middle');
+    tEl.setAttribute('font-size', '10');
+    tEl.setAttribute('fill', themeTxt + '88');
+    tEl.setAttribute('font-family', 'monospace');
+    tEl.textContent = lbl;
+    g.appendChild(tEl);
+  });
+}
+
+/* ── Update moving elements ────────────────────────────────────────────── */
+function updateArc(h) {
+  const [sx, sy]     = hToXY(h);
+  const [icon, color] = iconFor(h);
+  const [lx, ly]     = hToXY(0);
+
+  // Glow ring + core
+  ['glow-ring','sun-core'].forEach(id => {
+    document.getElementById(id).setAttribute('cx', sx.toFixed(1));
+    document.getElementById(id).setAttribute('cy', sy.toFixed(1));
+    document.getElementById(id).setAttribute('fill', color);
+  });
+
+  // Icon
+  const si = document.getElementById('sun-icon');
+  si.setAttribute('x', sx.toFixed(1));
+  si.setAttribute('y', sy.toFixed(1));
+  si.textContent = icon;
+
+  // Time label (above, clamped)
+  const tl = document.getElementById('time-lbl');
+  const lx2 = Math.max(50, Math.min(sx, 950));
+  const ly2 = Math.max(14, sy - 28);
+  tl.setAttribute('x', lx2.toFixed(1));
+  tl.setAttribute('y', ly2.toFixed(1));
+  tl.setAttribute('fill', themeAccent);
+  tl.textContent = String(h).padStart(2,'0') + ':00';
+
+  // Progress arc
+  let prog = '';
+  if (h > 0) {
+    prog = `M ${lx.toFixed(1)},${ly.toFixed(1)} A ${RX},${RY} 0 0,1 ${sx.toFixed(1)},${sy.toFixed(1)}`;
+  }
+  document.getElementById('arc-progress').setAttribute('d', prog);
+}
+
+/* ── Mouse → hour conversion ───────────────────────────────────────────── */
+function clientToHour(clientX, clientY) {
+  const svg  = document.getElementById('arc-svg');
+  const rect = svg.getBoundingClientRect();
+  const vb   = svg.viewBox.baseVal;
+  const svgX = (clientX - rect.left)  * (vb.width  / rect.width);
+  const svgY = (clientY - rect.top)   * (vb.height / rect.height);
+
+  const dx = svgX - CX;
+  const dy = -(svgY - CY);               // flip y for math coords
+  let angle = Math.atan2(dy, dx);
+  angle = Math.max(0, Math.min(Math.PI, angle));
+  return Math.max(0, Math.min(23, Math.round((1 - angle / Math.PI) * 24)));
+}
+
+/* ── Drag events ───────────────────────────────────────────────────────── */
+const handle = document.getElementById('sun-handle');
+const svgEl  = document.getElementById('arc-svg');
+
+function onMove(e) {
+  if (!isDragging) return;
+  e.preventDefault();
+  const cx = e.touches ? e.touches[0].clientX : e.clientX;
+  const cy = e.touches ? e.touches[0].clientY : e.clientY;
+  const h  = clientToHour(cx, cy);
+  if (h !== currentHour) { currentHour = h; updateArc(h); }
+}
+
+function onEnd() {
+  if (!isDragging) return;
+  isDragging = false;
+  handle.classList.remove('dragging');
+  document.removeEventListener('mousemove', onMove);
+  document.removeEventListener('mouseup',   onEnd);
+  document.removeEventListener('touchmove', onMove);
+  document.removeEventListener('touchend',  onEnd);
+  Streamlit.setComponentValue(currentHour);
+}
+
+function onStart(e) {
+  e.preventDefault();
+  isDragging = true;
+  handle.classList.add('dragging');
+  document.addEventListener('mousemove', onMove);
+  document.addEventListener('mouseup',   onEnd);
+  document.addEventListener('touchmove', onMove, {passive: false});
+  document.addEventListener('touchend',  onEnd);
+}
+
+handle.addEventListener('mousedown',  onStart);
+handle.addEventListener('touchstart', onStart, {passive: false});
+
+// Click anywhere on arc also works
+svgEl.addEventListener('click', function(e) {
+  if (isDragging) return;
+  const h = clientToHour(e.clientX, e.clientY);
+  currentHour = h;
+  updateArc(h);
+  Streamlit.setComponentValue(h);
+});
+
+/* ── Streamlit render callback ─────────────────────────────────────────── */
+function onRender(event) {
+  const args = event.detail.args;
+  if (args.theme) {
+    themeAccent = args.theme.accent || '#FFD700';
+    themeTxt    = args.theme.text   || '#333333';
+  }
+  if (!isDragging && args.hour !== undefined) {
+    currentHour = args.hour;
+  }
+  buildMarkers();
+  updateArc(currentHour);
+}
+
+Streamlit.events.addEventListener(Streamlit.RENDER_EVENT, onRender);
+Streamlit.setComponentReady();
+Streamlit.setFrameHeight(240);
+</script>
+</body>
+</html>
